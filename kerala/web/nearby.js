@@ -37,6 +37,8 @@ window.VF_NEARBY = (function () {
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter"
   ];
+  // Longest wait for one mirror before it is cancelled and the next is asked (#235).
+  var SERVER_TIMEOUT_MS = 10000;
 
   // amenity/office value -> { group, type }
   var CLASS = {
@@ -93,7 +95,9 @@ window.VF_NEARBY = (function () {
   function buildQuery(lat, lng, radius) {
     var a = "(around:" + radius + "," + lat + "," + lng + ")";
     return (
-      "[out:json][timeout:25];(" +
+      "[out:json][timeout:" +
+      SERVER_TIMEOUT_MS / 1000 +
+      "];(" +
       'nwr["amenity"~"^(hospital|clinic|doctors|police|post_office|fire_station|townhall|courthouse)$"]' +
       a +
       ";" +
@@ -159,7 +163,58 @@ window.VF_NEARBY = (function () {
   var cache = {};
 
   /**
-   * POST an Overpass query, falling back to the next mirror on failure.
+   * POST the query to one mirror and cancel it after SERVER_TIMEOUT_MS.
+   * @param {string} url  Mirror URL.
+   * @param {string} query  Overpass QL query.
+   * @param {AbortSignal} [signal]  Optional abort signal from the caller.
+   * @returns {Promise<Object>} Parsed Overpass JSON.
+   */
+  function askServer(url, query, signal) {
+    var ctl = new AbortController();
+    var timedOut = false;
+    var onAbort = function () {
+      ctl.abort();
+    };
+    if (signal) {
+      if (signal.aborted) ctl.abort();
+      else signal.addEventListener("abort", onAbort);
+    }
+    var timer = setTimeout(function () {
+      timedOut = true;
+      ctl.abort();
+    }, SERVER_TIMEOUT_MS);
+    return Promise.resolve()
+      .then(function () {
+        return fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: "data=" + encodeURIComponent(query),
+          signal: ctl.signal
+        });
+      })
+      .then(function (r) {
+        if (!r.ok) throw new Error("Overpass " + r.status);
+        return r.json();
+      })
+      .then(function (json) {
+        if (json && typeof json.remark === "string" && /runtime error/i.test(json.remark)) {
+          throw new Error("Overpass " + json.remark);
+        }
+        return json;
+      })
+      .catch(function (e) {
+        // Our own time limit is not a cancel from the caller: move on.
+        if (timedOut && !(signal && signal.aborted)) throw new Error("Overpass timed out");
+        throw e;
+      })
+      .finally(function () {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+      });
+  }
+
+  /**
+   * POST an Overpass query, falling back to the next mirror on failure or a time limit.
    * @param {string} query  Overpass QL query.
    * @param {AbortSignal} [signal]  Optional abort signal.
    * @returns {Promise<Object>} Parsed Overpass JSON.
@@ -172,26 +227,11 @@ window.VF_NEARBY = (function () {
      */
     function tryNext() {
       var url = ENDPOINTS[i++];
-      return fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: "data=" + encodeURIComponent(query),
-        signal: signal
-      })
-        .then(function (r) {
-          if (!r.ok) throw new Error("Overpass " + r.status);
-          return r.json();
-        })
-        .then(function (json) {
-          if (json && typeof json.remark === "string" && /runtime error/i.test(json.remark)) {
-            throw new Error("Overpass " + json.remark);
-          }
-          return json;
-        })
-        .catch(function (e) {
-          if (i < ENDPOINTS.length && e.name !== "AbortError") return tryNext();
-          throw e;
-        });
+      return askServer(url, query, signal).catch(function (e) {
+        var cancelled = (signal && signal.aborted) || (e && e.name === "AbortError");
+        if (i < ENDPOINTS.length && !cancelled) return tryNext();
+        throw e;
+      });
     }
     return tryNext();
   }

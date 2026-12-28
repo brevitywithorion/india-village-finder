@@ -62,3 +62,16 @@ test("Retry after a soil lookup times out sends new requests", async ({ page }) 
   await retry.click();
   await expect.poll(() => held.count).toBe(4);
 });
+
+test("a nearby lookup asks the backup server before showing retry", async ({ page }) => {
+  const held = await hold(page, /overpass/);
+  await openVillage(page);
+  await page.locator("#panel .vd-tile", { hasText: "Find nearby services" }).click();
+  await expect.poll(() => held.count).toBe(1);
+  await page.clock.fastForward(10_500);
+  await expect.poll(() => held.count).toBe(2);
+  const retry = page.locator("#panel .vd-out-body .nb-retry");
+  await expect(retry).toHaveCount(0);
+  await page.clock.fastForward(10_500);
+  await expect(retry).toBeVisible();
+});

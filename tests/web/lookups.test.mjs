@@ -166,6 +166,94 @@ describe("nearby services", () => {
     await assert.rejects(window.VF_NEARBY.fetch(LAT, LNG), { name: "AbortError" });
     assert.equal(urls.length, 1);
   });
+
+  /**
+   * Load nearby.js with timers fired by hand. A mirror listed in `hangs` never
+   * answers and rejects only when its request is cancelled.
+   */
+  function withHangingServers(hangs) {
+    const calls = [];
+    const timers = new Map();
+    let nextTimer = 1;
+    const window = loadTemplate("nearby.js", {
+      setTimeout: (fn, ms) => {
+        timers.set(nextTimer, { fn, ms });
+        return nextTimer++;
+      },
+      clearTimeout: (id) => timers.delete(id),
+      fetch: (url, init) => {
+        calls.push({ url, init });
+        if (hangs(calls.length)) {
+          return new Promise((_resolve, reject) => {
+            const abort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+            if (init.signal.aborted) abort();
+            else init.signal.addEventListener("abort", abort);
+          });
+        }
+        return Promise.resolve(
+          ok({ elements: [node(0.01, { amenity: "police", name: "Backup PS" })] })
+        );
+      }
+    });
+    const fire = () => {
+      for (const [id, { fn }] of [...timers]) {
+        timers.delete(id);
+        fn();
+      }
+    };
+    return { window, calls, timers, fire };
+  }
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  it("cancels a server that never answers and asks the next one", async () => {
+    const { window, calls, timers, fire } = withHangingServers((call) => call === 1);
+    const pending = window.VF_NEARBY.fetch(LAT, LNG);
+    await settle();
+    assert.equal(calls.length, 1);
+    fire();
+    const got = await pending;
+    assert.equal(got.civic[0].name, "Backup PS");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].init.signal.aborted, true);
+    assert.equal(calls[1].init.signal.aborted, false);
+    assert.notEqual(calls[0].url, calls[1].url);
+    assert.equal(timers.size, 0);
+  });
+
+  it("fails when neither server answers, and cancels both requests", async () => {
+    const { window, calls, fire } = withHangingServers(() => true);
+    const pending = window.VF_NEARBY.fetch(LAT, LNG);
+    await settle();
+    fire();
+    await settle();
+    fire();
+    await assert.rejects(pending, /Overpass timed out/);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every((call) => call.init.signal.aborted));
+  });
+
+  it("stops without asking the next server when the caller cancels", async () => {
+    const { window, calls, timers } = withHangingServers(() => true);
+    const ctl = new AbortController();
+    const pending = window.VF_NEARBY.fetch(LAT, LNG, { signal: ctl.signal });
+    await settle();
+    ctl.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.equal(calls.length, 1);
+    assert.equal(timers.size, 0);
+  });
+
+  it("gives the query the same time limit as the request", async () => {
+    const { window, calls, timers } = withHangingServers(() => true);
+    const ctl = new AbortController();
+    const pending = window.VF_NEARBY.fetch(LAT, LNG, { signal: ctl.signal });
+    await settle();
+    const [{ ms }] = timers.values();
+    const query = decodeURIComponent(calls[0].init.body);
+    assert.match(query, new RegExp(`\\[timeout:${ms / 1000}\\]`));
+    ctl.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+  });
 });
 
 describe("soil reply", () => {
