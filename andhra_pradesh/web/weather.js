@@ -10,8 +10,9 @@
    it out; view(wx) turns the data into display strings with "—" for those.
    A reply with nothing usable rejects, like a failed request.
 
-   Results are cached per ~1 km grid cell for the session, so re-opening the
-   same village (or a neighbouring one) doesn't refetch.
+   Results are cached per ~1 km grid cell for 30 minutes, so re-opening the
+   same village (or a neighbouring one) soon after doesn't refetch, and a
+   page left open asks again instead of showing old weather.
 
    Weather data by Open-Meteo.com (CC BY 4.0).
 
@@ -40,8 +41,9 @@ window.VF_WEATHER = (function () {
   "use strict";
 
   var ENDPOINT = "https://api.open-meteo.com/v1/forecast";
-  var cache = {}; // "lat,lng" (2dp ≈ 1 km) -> Promise
+  var cache = {}; // "lat,lng" (2dp ≈ 1 km) -> {at: ms when asked, promise: Promise}
   var WEATHER_TIMEOUT_MS = 10000; // cancel a request that never answers (#179)
+  var WEATHER_MAX_AGE_MS = 30 * 60 * 1000; // ask again for older weather (#236)
 
   /**
    * Group a WMO weather-interpretation code into one of the app's i18n label
@@ -156,14 +158,16 @@ window.VF_WEATHER = (function () {
   }
 
   /**
-   * Fetch current conditions + 7-day daily forecast for a point (cached).
+   * Fetch current conditions + 7-day daily forecast for a point (cached for 30 minutes).
    * @param {number} lat  Latitude.
    * @param {number} lng  Longitude.
    * @returns {Promise<{current: WeatherNow, days: WeatherDay[]}>}
    */
   function fetchWeather(lat, lng) {
     var key = lat.toFixed(2) + "," + lng.toFixed(2);
-    if (cache[key]) return cache[key];
+    var now = Date.now();
+    var hit = cache[key];
+    if (hit && now >= hit.at && now - hit.at <= WEATHER_MAX_AGE_MS) return hit.promise;
     var url =
       ENDPOINT +
       "?latitude=" +
@@ -174,7 +178,7 @@ window.VF_WEATHER = (function () {
       "&daily=temperature_2m_max,temperature_2m_min,precipitation_sum," +
       "precipitation_probability_max,weather_code" +
       "&timezone=Asia%2FKolkata&forecast_days=7";
-    cache[key] = window.VF_LOOKUP.fetchWithLimit(url, WEATHER_TIMEOUT_MS)
+    var promise = window.VF_LOOKUP.fetchWithLimit(url, WEATHER_TIMEOUT_MS)
       .then(function (j) {
         var c = j.current || {};
         var d = j.daily || {};
@@ -205,10 +209,11 @@ window.VF_WEATHER = (function () {
         return wx;
       })
       .catch(function (e) {
-        delete cache[key]; // don't cache failures — allow retry
+        if (cache[key] && cache[key].promise === promise) delete cache[key]; // don't cache failures — allow retry
         throw e;
       });
-    return cache[key];
+    cache[key] = { at: now, promise: promise };
+    return promise;
   }
 
   return { fetch: fetchWeather, describe: describe, view: view };

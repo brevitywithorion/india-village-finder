@@ -17,10 +17,12 @@ const down = { ok: false, status: 504 };
  * Load a template with a fetch that records each URL and answers from `reply`.
  * @param {string} file  Template file name.
  * @param {(url: string, call: number) => object} reply  Gets the URL and the call number from 1.
+ * @param {object} [extra]  More globals for the template (e.g. a fake `Date`).
  */
-function withFetch(file, reply) {
+function withFetch(file, reply, extra = {}) {
   const urls = [];
   const window = loadTemplate(file, {
+    ...extra,
     fetch: async (url) => {
       urls.push(url);
       return reply(url, urls.length);
@@ -237,6 +239,18 @@ describe("soil reply", () => {
   });
 });
 
+/** A fake `Date` whose clock moves only when the test sets `clock.ms`. */
+function fakeClock() {
+  const clock = { ms: Date.parse("2026-12-24T06:00:00Z") };
+  class FakeDate extends Date {
+    static now() {
+      return clock.ms;
+    }
+  }
+  clock.Date = FakeDate;
+  return clock;
+}
+
 describe("weather reply", () => {
   const REPLY = {
     current: {
@@ -289,5 +303,62 @@ describe("weather reply", () => {
     await window.VF_WEATHER.fetch(17, 79);
     await window.VF_WEATHER.fetch(17, 79);
     assert.equal(urls.length, 3); // the good reply is cached
+  });
+
+  const MINUTE = 60_000;
+  /** Weather reply whose temperature rises by one with each request. */
+  const warming = (call) =>
+    ok({ ...REPLY, current: { ...REPLY.current, temperature_2m: 19 + call } });
+
+  it("asks once for the same place within 30 minutes", async () => {
+    const clock = fakeClock();
+    const { window, urls } = withFetch("weather.js", (_url, call) => warming(call), {
+      Date: clock.Date
+    });
+    await window.VF_WEATHER.fetch(17, 79);
+    clock.ms += 30 * MINUTE;
+    const again = await window.VF_WEATHER.fetch(17, 79);
+    assert.equal(again.current.tempC, 20);
+    assert.equal(urls.length, 1);
+  });
+
+  it("asks again when the saved weather is older than 30 minutes", async () => {
+    const clock = fakeClock();
+    const { window, urls } = withFetch("weather.js", (_url, call) => warming(call), {
+      Date: clock.Date
+    });
+    await window.VF_WEATHER.fetch(17, 79);
+    clock.ms += 30 * MINUTE + 1;
+    const fresh = await window.VF_WEATHER.fetch(17, 79);
+    assert.equal(fresh.current.tempC, 21);
+    const reused = await window.VF_WEATHER.fetch(17, 79);
+    assert.equal(reused.current.tempC, 21);
+    assert.equal(urls.length, 2);
+  });
+
+  it("can retry when asking again for expired weather fails", async () => {
+    const clock = fakeClock();
+    const { window, urls } = withFetch(
+      "weather.js",
+      (_url, call) => (call === 2 ? down : warming(call)),
+      { Date: clock.Date }
+    );
+    await window.VF_WEATHER.fetch(17, 79);
+    clock.ms += 31 * MINUTE;
+    await assert.rejects(window.VF_WEATHER.fetch(17, 79), /HTTP 504/);
+    const retried = await window.VF_WEATHER.fetch(17, 79);
+    assert.equal(retried.current.tempC, 22);
+    assert.equal(urls.length, 3);
+  });
+
+  it("asks again when the clock has moved backwards", async () => {
+    const clock = fakeClock();
+    const { window, urls } = withFetch("weather.js", (_url, call) => warming(call), {
+      Date: clock.Date
+    });
+    await window.VF_WEATHER.fetch(17, 79);
+    clock.ms -= MINUTE;
+    await window.VF_WEATHER.fetch(17, 79);
+    assert.equal(urls.length, 2);
   });
 });
