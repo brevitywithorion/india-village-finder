@@ -36,6 +36,8 @@ release attaches downloadable datasets; see [Releases][releases].
 
 ### Fixed
 
+- **Mandal shapes follow the current districts** (#112): both map modes use the
+  current village data, so mandals that moved are drawn under their new district.
 - **The map stopped working when unpkg.com or jsDelivr had a problem.** The map and
   search libraries are now served from this site, in the same versions as before.
 - **Native-names workflow** (#258). The install step keeps the CPU build of torch

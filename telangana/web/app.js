@@ -1678,6 +1678,27 @@
   }
 
   /**
+   * Match vector-tile mandals to the district in the current village data.
+   * Boundary files can still carry the district a mandal belonged to before
+   * districts were reorganised. Shapes unknown to the village data keep their
+   * original district.
+   * @param {District} d  Selected district.
+   * @returns {Array} MapLibre filter expression.
+   */
+  function btDistrictMandalFilter(d) {
+    var codes = [];
+    var other = [];
+    regions.mandals.forEach(function (m) {
+      (m.d === d.i ? codes : other).push(m.c);
+    });
+    return [
+      "any",
+      ["in", ["get", "c"], ["literal", codes]],
+      ["all", ["==", ["get", "d"], d.c], ["!", ["in", ["get", "c"], ["literal", other]]]]
+    ];
+  }
+
+  /**
    * District view: hide district layers (mirroring the Leaflet path, which
    * removes them), show this district's mandals with their own choropleth.
    * @param {District} d  Selected district.
@@ -1687,7 +1708,7 @@
   function btShowDistrict(d, breaks) {
     btGL(function (gl) {
       var ST = ["==", ["get", "state"], CFG.slug];
-      var IN_D = ["all", ST, ["==", ["get", "d"], d.c]];
+      var IN_D = ["all", ST, btDistrictMandalFilter(d)];
       ["bt-d-fill", "bt-d-line", "bt-d-hover"].forEach(function (id) {
         gl.setLayoutProperty(id, "visibility", "none");
       });
@@ -1715,7 +1736,7 @@
   function btHighlightMandal(m) {
     btGL(function (gl) {
       var ST = ["==", ["get", "state"], CFG.slug];
-      var IN_D = ["all", ST, ["==", ["get", "d"], regions.districts[m.d].c]];
+      var IN_D = ["all", ST, btDistrictMandalFilter(regions.districts[m.d])];
       gl.setFilter("bt-m-sel", ["all", IN_D, ["==", ["get", "c"], m.c]]);
       gl.setPaintProperty("bt-m-fill", "fill-opacity", [
         "case",
@@ -1951,7 +1972,8 @@
     }
     if (!geoM) geoM = { type: "FeatureCollection", features: [] };
     var feats = (geoM.features || []).filter(function (f) {
-      return f.properties.d === d.c;
+      var m = mByCode[f.properties.c];
+      return m ? m.d === d.i : f.properties.d === d.c;
     });
     var breaks = quantileBreaks(
       regions.mandals
